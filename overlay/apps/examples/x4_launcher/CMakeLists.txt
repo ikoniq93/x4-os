@@ -1,0 +1,24 @@
+if(CONFIG_EXAMPLES_X4_LAUNCHER)
+  nuttx_add_application(
+    NAME
+    ${CONFIG_EXAMPLES_X4_LAUNCHER_PROGNAME}
+    SRCS
+    x4_launcher_main.c
+    x4_applets_builtin.c
+    STACKSIZE
+    ${CONFIG_EXAMPLES_X4_LAUNCHER_STACKSIZE}
+    PRIORITY
+    ${CONFIG_EXAMPLES_X4_LAUNCHER_PRIORITY}
+    MODULE
+    ${CONFIG_EXAMPLES_X4_LAUNCHER})
+
+  nuttx_add_application(
+    NAME
+    x4diag
+    SRCS
+    x4_diag_main.c
+    STACKSIZE
+    6144
+    PRIORITY
+    ${CONFIG_EXAMPLES_X4_LAUNCHER_PRIORITY})
+endif()

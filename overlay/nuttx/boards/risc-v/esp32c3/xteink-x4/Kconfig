@@ -1,0 +1,7 @@
+#
+# Xteink X4 board Kconfig
+#
+
+if ARCH_BOARD_XTEINK_X4
+
+endif # ARCH_BOARD_XTEINK_X4

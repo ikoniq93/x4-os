@@ -1,0 +1,9 @@
+config SYSTEM_X4SDK
+	bool "Xteink X4 Lightweight Device & UI SDK (libx4sdk)"
+	default n
+	---help---
+		Lightweight device libraries for the Xteink X4 e-reader:
+		vectorized 1-bit E-Paper graphics (x4_gfx), UI widgets (x4_ui),
+		calibrated ADC/GPIO input with key-repeat and battery EMA (x4_input),
+		graceful power/sleep management (x4_power), hardware/Wi-Fi diagnostics
+		(x4_hw), and zero-boilerplate applet runtime (x4_app).

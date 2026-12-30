@@ -1,0 +1,11 @@
+include $(APPDIR)/Make.defs
+
+PROGNAME  = $(CONFIG_EXAMPLES_X4_LAUNCHER_PROGNAME) x4diag
+PRIORITY  = $(CONFIG_EXAMPLES_X4_LAUNCHER_PRIORITY)
+STACKSIZE = $(CONFIG_EXAMPLES_X4_LAUNCHER_STACKSIZE)
+MODULE    = $(CONFIG_EXAMPLES_X4_LAUNCHER)
+
+CSRCS     = x4_applets_builtin.c
+MAINSRC   = x4_launcher_main.c x4_diag_main.c
+
+include $(APPDIR)/Application.mk

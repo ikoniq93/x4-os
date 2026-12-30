@@ -1,0 +1,17 @@
+include $(TOPDIR)/Make.defs
+
+CSRCS = esp32c3_boot.c esp32c3_bringup.c x4_spi.c
+
+ifeq ($(CONFIG_BOARDCTL_RESET),y)
+  CSRCS += esp32c3_reset.c
+endif
+
+ifeq ($(CONFIG_DEV_GPIO),y)
+  CSRCS += x4_gpio.c
+endif
+
+ifeq ($(CONFIG_VIDEO_FB),y)
+  CSRCS += x4_epd_fb.c
+endif
+
+include $(TOPDIR)/boards/Board.defs

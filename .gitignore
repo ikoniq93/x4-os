@@ -1,0 +1,25 @@
+# Upstream NuttX working tree & build artifacts
+nuttxspace/
+sdk_apps/dist/
+
+# Legacy PlatformIO prototype files (excluded from NuttX overlay repo)
+/.pio/
+/src/
+/include/
+/platformio.ini
+/partitions.csv
+
+# Editor & OS metadata
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Compiled binaries & intermediates
+*.bin
+*.elf
+*.x4app
+*.o
+*.a
+*.d
+*.pyc
+__pycache__/

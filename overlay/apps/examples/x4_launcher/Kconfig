@@ -1,0 +1,29 @@
+config EXAMPLES_X4_LAUNCHER
+	tristate "Xteink X4 NuttX Launcher, Applets & Diagnostics"
+	default n
+	select SYSTEM_X4SDK
+	---help---
+		Interactive e-paper launcher, applet host, hardware identification,
+		live ADC/GPIO diagnostics, Wi-Fi manager, and MicroSD browser for
+		the Xteink X4 built on libx4sdk.
+
+if EXAMPLES_X4_LAUNCHER
+
+config EXAMPLES_X4_LAUNCHER_PROGNAME
+	string "Program name"
+	default "x4"
+
+config EXAMPLES_X4_LAUNCHER_PRIORITY
+	int "X4 Launcher priority"
+	default 100
+
+config EXAMPLES_X4_LAUNCHER_STACKSIZE
+	int "X4 Launcher stack size"
+	default 6144
+
+config EXAMPLES_X4_LAUNCHER_SPAWN_NSH
+	bool "Spawn concurrent NSH console task on boot"
+	default y
+	depends on SYSTEM_NSH
+
+endif

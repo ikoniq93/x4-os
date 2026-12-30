@@ -1,0 +1,3 @@
+ifneq ($(CONFIG_SYSTEM_X4SDK),)
+CONFIGURED_APPS += $(APPDIR)/system/x4sdk
+endif

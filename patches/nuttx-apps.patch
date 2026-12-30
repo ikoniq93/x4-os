@@ -1,0 +1,264 @@
+diff --git a/system/readline/readline_common.c b/system/readline/readline_common.c
+index 2b2c9df..4f90c69 100644
+--- a/system/readline/readline_common.c
++++ b/system/readline/readline_common.c
+@@ -88,22 +88,16 @@ struct cmdhist_s
+  * Private Data
+  ****************************************************************************/
+ 
+-/* <esc>[K is the VT100 command erases to the end of the line. */
++/* Pure ASCII cursor movement ('\r', '\b', ' ') is used instead of VT100 CSI
++ * sequences (<esc>[K, <esc>[D, <esc>[C) so line editing works identically in
++ * both VT100 terminal emulators and raw serial monitors.
++ */
+ 
+-#ifdef CONFIG_READLINE_ECHO
++#if defined(CONFIG_READLINE_ECHO) && \
++    (defined(CONFIG_READLINE_CMD_HISTORY) || \
++     defined(CONFIG_READLINE_EDIT_EMACS_REVERSE_SEARCH))
+ static const char g_erasetoeol[] = VT100_CLEAREOL;
+ #endif
+-#ifdef CONFIG_READLINE_EDIT
+-static const char g_curleft[]  =
+-                                  {
+-                                    ASCII_ESC, '[', 'D'
+-                                  };
+-
+-static const char g_curright[] =
+-                                  {
+-                                    ASCII_ESC, '[', 'C'
+-                                  };
+-#endif
+ 
+ #if defined(CONFIG_READLINE_TABCOMPLETION) || defined(CONFIG_READLINE_EDIT)
+ /* Prompt string to present at the beginning of the line.  Needed by tab
+@@ -956,13 +950,14 @@ static int word_skip(FAR const char *buf, int cursor, int bound,
+  *
+  ****************************************************************************/
+ 
+-static void redraw_line(FAR struct rl_common_s *vtbl, FAR const char *buf,
+-                         int nch, int cursor)
++static void redraw_line_clear(FAR struct rl_common_s *vtbl,
++                              FAR const char *buf, int nch, int cursor,
++                              int clear_cols)
+ {
++  int extra = (clear_cols > nch) ? (clear_cols - nch) : 0;
+   int i;
+ 
+   RL_PUTC(vtbl, '\r');
+-  RL_WRITE(vtbl, g_erasetoeol, sizeof(g_erasetoeol));
+ 
+   if (g_readline_prompt != NULL)
+     {
+@@ -977,41 +972,51 @@ static void redraw_line(FAR struct rl_common_s *vtbl, FAR const char *buf,
+       RL_WRITE(vtbl, buf, nch);
+     }
+ 
+-  for (i = nch; i > cursor; i--)
++  for (i = 0; i < extra; i++)
++    {
++      RL_PUTC(vtbl, ' ');
++    }
++
++  for (i = 0; i < extra + (nch - cursor); i++)
+     {
+-      RL_WRITE(vtbl, g_curleft, sizeof(g_curleft));
++      RL_PUTC(vtbl, ASCII_BS);
+     }
+ }
+ 
++static void redraw_line(FAR struct rl_common_s *vtbl, FAR const char *buf,
++                         int nch, int cursor)
++{
++  redraw_line_clear(vtbl, buf, nch, cursor, nch + 4);
++}
++
+ /****************************************************************************
+  * Name: redraw_tail
+  *
+  * Description:
+- *   Redraw just the tail of the line, from 'cursor' to 'nch': erase to
+- *   the end of line, rewrite whatever remains after the cursor (if
+- *   any), then move the cursor back left to where it started.  This is
+- *   the shared tail end of every edit that only changes content at or
+- *   after the cursor without moving it (Delete, Backspace, Ctrl+D,
+- *   Ctrl+W, inserting a character) -- unlike redraw_line(), it does
+- *   not touch the prompt or anything before the cursor, since none of
+- *   those callers need to.
++ *   Redraw just the tail of the line, from 'cursor' to 'nch', overwrite
++ *   'clear_extra' trailing columns with spaces, and step back with '\b'.
+  *
+  ****************************************************************************/
+ 
+ static void redraw_tail(FAR struct rl_common_s *vtbl, FAR const char *buf,
+-                         int nch, int cursor)
++                         int nch, int cursor, int clear_extra)
+ {
++  int tail = (cursor < nch) ? (nch - cursor) : 0;
+   int j;
+ 
+-  RL_WRITE(vtbl, g_erasetoeol, sizeof(g_erasetoeol));
++  if (tail > 0)
++    {
++      RL_WRITE(vtbl, buf + cursor, tail);
++    }
+ 
+-  if (cursor < nch)
++  for (j = 0; j < clear_extra; j++)
+     {
+-      RL_WRITE(vtbl, buf + cursor, nch - cursor);
+-      for (j = nch; j > cursor; j--)
+-        {
+-          RL_WRITE(vtbl, g_curleft, sizeof(g_curleft));
+-        }
++      RL_PUTC(vtbl, ' ');
++    }
++
++  for (j = 0; j < tail + clear_extra; j++)
++    {
++      RL_PUTC(vtbl, ASCII_BS);
+     }
+ }
+ #  endif /* CONFIG_READLINE_EDIT */
+@@ -1262,11 +1267,7 @@ ssize_t readline_common(FAR struct rl_common_s *vtbl, FAR char *buf,
+       return 0;
+     }
+ 
+-  /* <esc>[K is the VT100 command that erases to the end of the line. */
+-
+-#ifdef CONFIG_READLINE_ECHO
+-  RL_WRITE(vtbl, g_erasetoeol, sizeof(g_erasetoeol));
+-#endif
++  /* Do not emit <esc>[K on prompt startup so non-ANSI monitors stay clean */
+ 
+   /* Read characters until we have a full line. On each the loop we must
+    * be assured that there are two free bytes in the line buffer:  One for
+@@ -1703,15 +1704,15 @@ ssize_t readline_common(FAR struct rl_common_s *vtbl, FAR char *buf,
+                 {
+                   cursor--;
+                   escape = 0;
+-                  RL_WRITE(vtbl, g_curleft, sizeof(g_curleft));
++                  RL_PUTC(vtbl, ASCII_BS);
+                   continue;
+                 }
+ 
+               if (ch == 'C' && cursor < nch)
+                 {
+-                  cursor++;
+                   escape = 0;
+-                  RL_WRITE(vtbl, g_curright, sizeof(g_curright));
++                  RL_PUTC(vtbl, buf[cursor]);
++                  cursor++;
+                   continue;
+                 }
+ 
+@@ -1785,10 +1786,10 @@ ssize_t readline_common(FAR struct rl_common_s *vtbl, FAR char *buf,
+               nch--;
+ 
+ #  ifdef CONFIG_READLINE_ECHO
+-              /* Redraw: backspace, clear EOL, redraw tail, restore cursor */
++              /* Redraw: backspace, redraw tail + trailing space, restore */
+ 
+               RL_PUTC(vtbl, ASCII_BS);
+-              redraw_tail(vtbl, buf, nch, cursor);
++              redraw_tail(vtbl, buf, nch, cursor, 1);
+ #  endif
+             }
+ #else
+@@ -1798,7 +1799,8 @@ ssize_t readline_common(FAR struct rl_common_s *vtbl, FAR char *buf,
+ 
+ #  ifdef CONFIG_READLINE_ECHO
+               RL_PUTC(vtbl, ASCII_BS);
+-              RL_WRITE(vtbl, g_erasetoeol, sizeof(g_erasetoeol));
++              RL_PUTC(vtbl, ' ');
++              RL_PUTC(vtbl, ASCII_BS);
+ #  endif
+             }
+ #endif
+@@ -1844,7 +1846,7 @@ ssize_t readline_common(FAR struct rl_common_s *vtbl, FAR char *buf,
+           if (cursor > 0)
+             {
+               cursor--;
+-              RL_WRITE(vtbl, g_curleft, sizeof(g_curleft));
++              RL_PUTC(vtbl, ASCII_BS);
+             }
+         }
+       else if (ch == CTRL_D)            /* Ctrl+D = Delete at cursor */
+@@ -1858,33 +1860,35 @@ ssize_t readline_common(FAR struct rl_common_s *vtbl, FAR char *buf,
+                 }
+ 
+               nch--;
+-              redraw_tail(vtbl, buf, nch, cursor);
++              redraw_tail(vtbl, buf, nch, cursor, 1);
+             }
+         }
+       else if (ch == CTRL_E)            /* Ctrl+E = End */
+         {
+           while (cursor < nch)
+             {
++              RL_PUTC(vtbl, buf[cursor]);
+               cursor++;
+-              RL_WRITE(vtbl, g_curright, sizeof(g_curright));
+             }
+         }
+       else if (ch == CTRL_F)            /* Ctrl+F = Right */
+         {
+           if (cursor < nch)
+             {
++              RL_PUTC(vtbl, buf[cursor]);
+               cursor++;
+-              RL_WRITE(vtbl, g_curright, sizeof(g_curright));
+             }
+         }
+       else if (ch == CTRL_K)           /* Ctrl+K = Kill to EOL */
+         {
++          int killed = nch - cursor;
+           nch = cursor;
+           buf[nch] = '\0';
+-          RL_WRITE(vtbl, g_erasetoeol, sizeof(g_erasetoeol));
++          redraw_tail(vtbl, buf, nch, cursor, killed);
+         }
+       else if (ch == CTRL_U)           /* Ctrl+U = Kill to BOL */
+         {
++          int prev_nch = nch;
+           int j;
+           for (j = cursor; j < nch; j++)
+             {
+@@ -1894,10 +1898,11 @@ ssize_t readline_common(FAR struct rl_common_s *vtbl, FAR char *buf,
+           nch -= cursor;
+           cursor = 0;
+           buf[nch] = '\0';
+-          redraw_line(vtbl, buf, nch, cursor);
++          redraw_line_clear(vtbl, buf, nch, cursor, prev_nch);
+         }
+       else if (ch == CTRL_W)           /* Ctrl+W = Kill word backward */
+         {
++          int prev_nch = nch;
+           int start, k;
+           start = word_skip(buf, cursor, 0, false);
+           for (k = cursor; k < nch; k++)
+@@ -1908,14 +1913,7 @@ ssize_t readline_common(FAR struct rl_common_s *vtbl, FAR char *buf,
+           nch -= (cursor - start);
+           cursor = start;
+           buf[nch] = '\0';
+-
+-          /* Unlike Ctrl+K, Ctrl+W moves the cursor back by a variable
+-           * number of columns. Use redraw_line() instead of
+-           * redraw_tail() so the line is redrawn correctly regardless
+-           * of the cursor position, matching Delete handling.
+-           */
+-
+-          redraw_line(vtbl, buf, nch, cursor);
++          redraw_line_clear(vtbl, buf, nch, cursor, prev_nch);
+         }
+ 
+ #  ifdef CONFIG_READLINE_EDIT_EMACS_REVERSE_SEARCH
+@@ -1991,7 +1989,7 @@ ssize_t readline_common(FAR struct rl_common_s *vtbl, FAR char *buf,
+ #  ifdef CONFIG_READLINE_ECHO
+               if (cursor < nch)
+                 {
+-                  redraw_tail(vtbl, buf, nch, cursor);
++                  redraw_tail(vtbl, buf, nch, cursor, 0);
+                 }
+ #  endif
+             }

@@ -1,0 +1,843 @@
+diff --git a/arch/risc-v/src/cmake/Toolchain.cmake b/arch/risc-v/src/cmake/Toolchain.cmake
+index ee58c364..09a4fe32 100644
+--- a/arch/risc-v/src/cmake/Toolchain.cmake
++++ b/arch/risc-v/src/cmake/Toolchain.cmake
+@@ -76,8 +76,11 @@ if(CONFIG_ARCH_TOOLCHAIN_CLANG)
+ 
+ else()
+   find_program(RV_COMPILER riscv-none-elf-gcc)
++  find_program(RV_ESP_COMPILER riscv32-esp-elf-gcc)
+   if(RV_COMPILER)
+     set(CROSSDEV riscv-none-elf-)
++  elseif(RV_ESP_COMPILER AND CONFIG_ARCH_RV32)
++    set(CROSSDEV riscv32-esp-elf-)
+   else()
+     if(CONFIG_RISCV_TOOLCHAIN_GNU_RV32)
+       set(CROSSDEV riscv32-unknown-elf-)
+diff --git a/arch/risc-v/src/common/espressif/esp_adc.c b/arch/risc-v/src/common/espressif/esp_adc.c
+index a905d74e..cdf57907 100644
+--- a/arch/risc-v/src/common/espressif/esp_adc.c
++++ b/arch/risc-v/src/common/espressif/esp_adc.c
+@@ -43,7 +43,9 @@
+ #include "esp_private/adc_share_hw_ctrl.h"
+ #include "esp_private/esp_sleep_internal.h"
+ #include "esp_private/periph_ctrl.h"
++#include "esp_private/regi2c_ctrl.h"
+ #include "esp_private/sar_periph_ctrl.h"
++#include "esp_rom_sys.h"
+ #include "hal/adc_types.h"
+ #include "hal/adc_oneshot_hal.h"
+ #include "hal/adc_ll.h"
+@@ -406,6 +408,52 @@ static int esp_adc_ioctl(struct adc_dev_s *dev, int cmd,
+  *
+  ****************************************************************************/
+ 
++static int esp_adc_oneshot_convert_bounded(adc_oneshot_hal_ctx_t *hal,
++                                           int *out_raw)
++{
++  uint32_t event = (hal->unit == ADC_UNIT_1) ?
++                   ADC_LL_EVENT_ADC1_ONESHOT_DONE :
++                   ADC_LL_EVENT_ADC2_ONESHOT_DONE;
++  uint32_t div_denom = ADC_LL_CLKM_DIV_NUM_DEFAULT +
++                       (ADC_LL_CLKM_DIV_A_DEFAULT /
++                        ADC_LL_CLKM_DIV_B_DEFAULT) + 1;
++  uint32_t adc_ctrl_clk = (div_denom > 0) ?
++                          (hal->clk_src_freq_hz / div_denom) : 0;
++  uint32_t sample_delay_us = 0;
++  uint32_t wait_us = 0;
++
++  if (adc_ctrl_clk > 0 && adc_ctrl_clk < (APB_CLK_FREQ / 8))
++    {
++      sample_delay_us = ((1000 * 1000) / adc_ctrl_clk + 1) * 3;
++    }
++
++  adc_oneshot_ll_disable_all_unit();
++  adc_oneshot_ll_clear_event(event);
++  adc_oneshot_ll_enable(hal->unit);
++
++  adc_oneshot_ll_start(true);
++  esp_rom_delay_us(sample_delay_us);
++  adc_oneshot_ll_start(false);
++  esp_rom_delay_us(sample_delay_us);
++
++  while (!adc_oneshot_ll_get_event(event))
++    {
++      if (wait_us >= 2000)
++        {
++          adc_oneshot_ll_disable_all_unit();
++          *out_raw = 0;
++          return ERROR;
++        }
++
++      esp_rom_delay_us(1);
++      wait_us++;
++    }
++
++  *out_raw = (int)adc_oneshot_ll_get_raw_result(hal->unit);
++  adc_oneshot_ll_disable_all_unit();
++  return OK;
++}
++
+ static int esp_adc_oneshot_read(struct adc_dev_s *dev)
+ {
+   struct esp_adc_dev_s *priv = (struct esp_adc_dev_s *)dev->ad_priv;
+@@ -413,7 +461,7 @@ static int esp_adc_oneshot_read(struct adc_dev_s *dev)
+   struct esp_adc_oneshot_ch_s *ch;
+   irqstate_t flags;
+   adc_atten_t atten;
+-  int raw_value;
++  int raw_value = 0;
+   int voltage;
+   int i;
+   int ret = OK;
+@@ -432,8 +480,28 @@ static int esp_adc_oneshot_read(struct adc_dev_s *dev)
+   for (i = 0; i < priv->channels; i++)
+     {
+       ch = &priv->os_dev.ch_list[i];
++
++      /* Coordinate with Wi-Fi PHY / SAR ADC resets before masking IRQs */
++
++      adc_lock_acquire(priv->unit);
++      adc_reset_lock_acquire();
++
+       flags = spin_lock_irqsave(&g_adc_common.esp_adc_spinlock);
+ 
++      /* Restore SAR I2C + APB_SARADC bus/func clocks & power in case
++       * sar_periph_ctrl_adc_reset() (Wi-Fi RF init) or light sleep cleared
++       * APB_SARADC_CLK_EN or xpd_sar_force.
++       */
++
++      regi2c_saradc_enable();
++      PERIPH_RCC_ATOMIC()
++        {
++          adc_ll_enable_bus_clock(true);
++        }
++
++      adc_ll_enable_func_clock(true);
++      adc_ll_digi_set_power_manage(ADC_LL_POWER_SW_ON);
++
+       /* Read the ADC value */
+ 
+       adc_oneshot_hal_setup(hal, ch->channel);
+@@ -444,11 +512,16 @@ static int esp_adc_oneshot_read(struct adc_dev_s *dev)
+           adc_set_hw_calibration_code(priv->unit, atten);
+         }
+ 
+-      adc_oneshot_ll_disable_all_unit();
+-      ret = adc_oneshot_hal_convert(hal, &raw_value);
+-      if (!ret)
++      ret = esp_adc_oneshot_convert_bounded(hal, &raw_value);
++      regi2c_saradc_disable();
++
++      if (ret != OK)
+         {
+-          aerr("invalid one-shot ADC read\n");
++          spin_unlock_irqrestore(&g_adc_common.esp_adc_spinlock, flags);
++          adc_reset_lock_release();
++          adc_lock_release(priv->unit);
++          aerr("invalid or timed-out one-shot ADC read\n");
++          continue;
+         }
+ 
+       /* Apply calibration if possible */
+@@ -474,6 +547,8 @@ static int esp_adc_oneshot_read(struct adc_dev_s *dev)
+       priv->cb->au_receive(dev, ch->channel, (int32_t)voltage);
+ 
+       spin_unlock_irqrestore(&g_adc_common.esp_adc_spinlock, flags);
++      adc_reset_lock_release();
++      adc_lock_release(priv->unit);
+ 
+       ainfo("read adc %d ch %d (cali: %d): value %ld (raw %d)\n",
+             priv->unit, ch->channel, ch->calibrated,
+diff --git a/arch/risc-v/src/common/espressif/esp_spi.c b/arch/risc-v/src/common/espressif/esp_spi.c
+index 72ea0f8d..b0703cfa 100644
+--- a/arch/risc-v/src/common/espressif/esp_spi.c
++++ b/arch/risc-v/src/common/espressif/esp_spi.c
+@@ -356,7 +356,7 @@ static spi_hal_timing_param_t timing_param =
+     .no_compensate = 0,
+     .half_duplex = 0,
+     .input_delay_ns = 0,
+-#ifdef SPI_VIA_IOMUX
++#if SPI_VIA_IOMUX
+     .use_gpio = 0,
+ #else
+     .use_gpio = 1,
+@@ -1242,7 +1242,12 @@ static uint32_t esp_spi_poll_send(struct esp_spi_priv_s *priv, uint32_t wd)
+ 
+   spi_hal_user_start(priv->ctx);
+ 
+-  while (!spi_hal_usr_is_done(priv->ctx));
++  for (uint32_t spin = 0;
++       !spi_hal_usr_is_done(priv->ctx) && spin < 200000U;
++       spin++)
++    {
++    }
++
+   spi_hal_fetch_result(priv->ctx);
+ 
+   spiinfo("send=0x%" PRIx32 " and recv=0x%" PRIx32 "\n", wd, val);
+@@ -1353,13 +1358,17 @@ static void esp_spi_poll_exchange(struct esp_spi_priv_s *priv,
+ 
+       spi_hal_setup_trans(priv->ctx, priv->dev_cfg, &trans);
+       spi_hal_push_tx_buffer(priv->ctx, &trans);
+-      spi_hal_user_start(priv->ctx);
+       spi_hal_enable_data_line(priv->ctx->hw,
+                                (!priv->timing_param->half_duplex && \
+                                 trans.rcv_buffer) || trans.send_buffer,
+                                !!trans.rcv_buffer);
++      spi_hal_user_start(priv->ctx);
+ 
+-      while (!spi_hal_usr_is_done(priv->ctx));
++      for (uint32_t spin = 0;
++           !spi_hal_usr_is_done(priv->ctx) && spin < 200000U;
++           spin++)
++        {
++        }
+ 
+       if (rp != NULL)
+         {
+diff --git a/arch/risc-v/src/common/espressif/esp_start.c b/arch/risc-v/src/common/espressif/esp_start.c
+index f5bb149c..b48cdaca 100644
+--- a/arch/risc-v/src/common/espressif/esp_start.c
++++ b/arch/risc-v/src/common/espressif/esp_start.c
+@@ -63,6 +63,7 @@
+ #  include "soc/lp_peri_pms_reg.h"
+ #endif
+ #include "soc/rtc.h"
++#include "soc/rtc_cntl_reg.h"
+ 
+ #include "bootloader_init.h"
+ #include "bootloader_sha.h"
+@@ -238,6 +239,16 @@ int modify_rom_segments_lma(uint32_t *app_irom_start,
+   unsigned int ram_segments = 0;
+   unsigned int rom_segments = 0;
+   size_t offset = CONFIG_BOOTLOADER_OFFSET_IN_FLASH;
++  uint32_t rtc_boot = REG_READ(RTC_CNTL_STORE6_REG);
++  volatile uint32_t *jump_tok = (volatile uint32_t *)0x3fcde6f0U;
++
++  REG_WRITE(RTC_CNTL_STORE6_REG, 0);
++  if ((rtc_boot & 0xfffff000U) == 0x5834b000U && *jump_tok == 0x5834434cU)
++    {
++      offset = (size_t)(rtc_boot & 0x00000fffU) << 16;
++    }
++
++  *jump_tok = 0;
+ 
+   /* Read image header */
+ 
+diff --git a/arch/risc-v/src/common/espressif/esp_temperature_sensor.c b/arch/risc-v/src/common/espressif/esp_temperature_sensor.c
+index 4d8fb1a1..50906e82 100644
+--- a/arch/risc-v/src/common/espressif/esp_temperature_sensor.c
++++ b/arch/risc-v/src/common/espressif/esp_temperature_sensor.c
+@@ -58,6 +58,9 @@
+ #include "esp_clk.h"
+ 
+ #include "periph_ctrl.h"
++#include "esp_private/regi2c_ctrl.h"
++#include "esp_private/sar_periph_ctrl.h"
++#include "esp_rom_sys.h"
+ #include "soc/gpio_sig_map.h"
+ #include "soc/reg_base.h"
+ #include "soc/periph_defs.h"
+@@ -454,7 +457,6 @@ static int esp_temperature_sensor_install(struct esp_temp_priv_s *priv,
+ #  if SOC_RCC_IS_INDEPENDENT
+       adc_ll_enable_func_clock(true);
+ #  endif
+-      adc_ll_reset_register();
+ #endif
+     }
+ 
+@@ -540,13 +542,31 @@ static int esp_temperature_sensor_get_celsius(struct esp_temp_priv_s *priv,
+   uint32_t tsens_out;
+   float *out = (float *)buffer;
+ 
+-  nxmutex_lock(&priv->lock);
+-  if (priv == NULL)
++  if (priv == NULL || priv->tsens_attribute == NULL)
+     {
+       snwarn("Temperature sensor has not been installed");
+-      goto err;
++      return ERROR;
++    }
++
++  nxmutex_lock(&priv->lock);
++  adc_reset_lock_acquire();
++
++  regi2c_saradc_enable();
++  ADC_BUS_CLK_ATOMIC()
++    {
++#if !SOC_TSENS_IS_INDEPENDENT_FROM_ADC
++      adc_ll_enable_bus_clock(true);
++#endif
+     }
+ 
++  TSENS_RCC_ATOMIC()
++    {
++      temperature_sensor_ll_bus_clk_enable(true);
++    }
++
++  temperature_sensor_ll_clk_sel(priv->clk_src);
++  temperature_sensor_ll_set_range(priv->tsens_attribute->reg_val);
++
+   esp_temperature_sensor_enable(priv);
+   if (priv->tempstate != TEMP_SENSOR_ENABLE)
+     {
+@@ -554,24 +574,31 @@ static int esp_temperature_sensor_get_celsius(struct esp_temp_priv_s *priv,
+       goto err;
+     }
+ 
++  esp_rom_delay_us(30);
+   tsens_out = temperature_sensor_ll_get_raw_value();
+   sninfo("Temperature sensor raw value: %ld", tsens_out);
+ 
+   *out = temperature_sensor_parse_raw_value(tsens_out,
+                                      priv->tsens_attribute->offset);
+   esp_temperature_sensor_disable(priv);
++  regi2c_saradc_disable();
++  adc_reset_lock_release();
+ 
+   if (*out < priv->tsens_attribute->range_min ||
+       *out > priv->tsens_attribute->range_max)
+     {
+       snwarn("Temperature sensor value is out of range");
+-      goto err;
++      nxmutex_unlock(&priv->lock);
++      return ERROR;
+     }
+ 
+   nxmutex_unlock(&priv->lock);
+   return OK;
+ 
+ err:
++  esp_temperature_sensor_disable(priv);
++  regi2c_saradc_disable();
++  adc_reset_lock_release();
+   nxmutex_unlock(&priv->lock);
+   return ERROR;
+ }
+diff --git a/arch/risc-v/src/common/espressif/esp_usbserial.c b/arch/risc-v/src/common/espressif/esp_usbserial.c
+index 90aa1619..5aa0ed56 100644
+--- a/arch/risc-v/src/common/espressif/esp_usbserial.c
++++ b/arch/risc-v/src/common/espressif/esp_usbserial.c
+@@ -38,9 +38,11 @@
+ #endif
+ 
+ #include <nuttx/arch.h>
++#include <nuttx/clock.h>
+ #include <nuttx/irq.h>
+ #include <nuttx/kmalloc.h>
+ #include <nuttx/serial/serial.h>
++#include <nuttx/wdog.h>
+ #include <arch/irq.h>
+ 
+ #include "riscv_internal.h"
+@@ -49,6 +51,7 @@
+ #include "esp_irq.h"
+ 
+ #include "esp_private/periph_ctrl.h"
++#include "esp_rom_sys.h"
+ #include "hal/uart_hal.h"
+ #include "hal/usb_serial_jtag_ll.h"
+ 
+@@ -62,9 +65,15 @@
+ #define USJ_RCC_ATOMIC()
+ #endif
+ 
+-/* The hardware buffer has a fixed size of 64 bytes */
++/* The hardware buffer has a fixed size of 64 bytes; use a larger software
++ * TX ring buffer and cap bulk packet writes to 63 bytes so every flush is a
++ * short USB packet delivered immediately without requiring a separate ZLP.
++ */
+ 
+-#define ESP_USBCDC_BUFFERSIZE 64
++#define ESP_USBCDC_BUFFERSIZE    64
++#define ESP_USBCDC_TXBUFFERSIZE  512
++#define ESP_USBCDC_MAX_PKT       63
++#define ESP_USBCDC_TX_TIMEOUT_MS 30
+ 
+ /****************************************************************************
+  * Private Types
+@@ -75,6 +84,8 @@ struct esp_priv_s
+   const uint8_t  source;        /* Source ID */
+   const uint8_t  irq;           /* IRQ number assigned to the source */
+   int            cpuint;        /* CPU interrupt assigned */
++  struct wdog_s  tx_wdog;       /* Watchdog to unblock TX when host offline */
++  volatile bool  host_online;   /* True while USB host is draining EP1 IN */
+ };
+ 
+ /****************************************************************************
+@@ -94,21 +105,25 @@ static void esp_rxint(struct uart_dev_s *dev, bool enable);
+ static bool esp_rxavailable(struct uart_dev_s *dev);
+ static bool esp_txready(struct uart_dev_s *dev);
+ static void esp_send(struct uart_dev_s *dev, int ch);
++static ssize_t esp_sendbuf(struct uart_dev_s *dev,
++                           const void *buf, size_t len);
+ static int  esp_receive(struct uart_dev_s *dev, unsigned int *status);
+ static int  esp_ioctl(struct file *filep, int cmd, unsigned long arg);
++static void esp_tx_timeout(wdparm_t arg);
+ 
+ /****************************************************************************
+  * Private Data
+  ****************************************************************************/
+ 
+ static char g_rxbuffer[ESP_USBCDC_BUFFERSIZE];
+-static char g_txbuffer[ESP_USBCDC_BUFFERSIZE];
++static char g_txbuffer[ESP_USBCDC_TXBUFFERSIZE];
+ 
+ static struct esp_priv_s g_usbserial_priv =
+ {
+-  .source = ETS_USB_SERIAL_JTAG_INTR_SOURCE,
+-  .irq    = ESP_SOURCE2IRQ(ETS_USB_SERIAL_JTAG_INTR_SOURCE),
+-  .cpuint = -ENOMEM,
++  .source      = ETS_USB_SERIAL_JTAG_INTR_SOURCE,
++  .irq         = ESP_SOURCE2IRQ(ETS_USB_SERIAL_JTAG_INTR_SOURCE),
++  .cpuint      = -ENOMEM,
++  .host_online = true,
+ };
+ 
+ static struct uart_ops_s g_uart_ops =
+@@ -123,6 +138,7 @@ static struct uart_ops_s g_uart_ops =
+   .txready     = esp_txready,
+   .txempty     = NULL,
+   .send        = esp_send,
++  .sendbuf     = esp_sendbuf,
+   .receive     = esp_receive,
+   .ioctl       = esp_ioctl,
+ };
+@@ -141,7 +157,7 @@ uart_dev_t g_uart_usbserial =
+     },
+   .xmit =
+     {
+-      .size = ESP_USBCDC_BUFFERSIZE,
++      .size = ESP_USBCDC_TXBUFFERSIZE,
+       .buffer = g_txbuffer,
+     },
+   .ops = &g_uart_ops,
+@@ -164,9 +180,27 @@ uart_dev_t g_uart_usbserial =
+  *
+  ****************************************************************************/
+ 
++static void esp_tx_timeout(wdparm_t arg)
++{
++  struct uart_dev_s *dev = (struct uart_dev_s *)arg;
++  struct esp_priv_s *priv = (struct esp_priv_s *)dev->priv;
++
++  if (!usb_serial_jtag_ll_txfifo_writable())
++    {
++      /* No USB host CDC client is polling EP1 IN; drop queued TX bytes so
++       * printf() / console writers never deadlock the system.
++       */
++
++      priv->host_online = false;
++    }
++
++  uart_xmitchars(dev);
++}
++
+ static int esp_interrupt(int irq, void *context, void *arg)
+ {
+   struct uart_dev_s *dev = (struct uart_dev_s *)arg;
++  struct esp_priv_s *priv = (struct esp_priv_s *)dev->priv;
+   uint32_t int_status = usb_serial_jtag_ll_get_intsts_mask();
+ 
+   /* Send buffer has room and can accept new data. */
+@@ -175,7 +209,14 @@ static int esp_interrupt(int irq, void *context, void *arg)
+     {
+       usb_serial_jtag_ll_clr_intsts_mask(
+         USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY);
++      priv->host_online = true;
++      wd_cancel(&priv->tx_wdog);
+       uart_xmitchars(dev);
++      if (dev->xmit.head != dev->xmit.tail)
++        {
++          wd_start(&priv->tx_wdog, MSEC2TICK(ESP_USBCDC_TX_TIMEOUT_MS),
++                   esp_tx_timeout, (wdparm_t)dev);
++        }
+     }
+ 
+   /* Data from the host are available to read. */
+@@ -184,6 +225,7 @@ static int esp_interrupt(int irq, void *context, void *arg)
+     {
+       usb_serial_jtag_ll_clr_intsts_mask(
+         USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT);
++      priv->host_online = true;
+       uart_recvchars(dev);
+     }
+ 
+@@ -225,15 +267,23 @@ static void esp_shutdown(struct uart_dev_s *dev)
+ 
+ static void esp_txint(struct uart_dev_s *dev, bool enable)
+ {
+-  usb_serial_jtag_ll_txfifo_flush();
++  struct esp_priv_s *priv = (struct esp_priv_s *)dev->priv;
+ 
+   if (enable)
+     {
++      usb_serial_jtag_ll_txfifo_flush();
+       usb_serial_jtag_ll_ena_intr_mask(
+         USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY);
++      if (dev->xmit.head != dev->xmit.tail)
++        {
++          clock_t delay = priv->host_online ?
++                          MSEC2TICK(ESP_USBCDC_TX_TIMEOUT_MS) : 1;
++          wd_start(&priv->tx_wdog, delay, esp_tx_timeout, (wdparm_t)dev);
++        }
+     }
+   else
+     {
++      wd_cancel(&priv->tx_wdog);
+       usb_serial_jtag_ll_disable_intr_mask(
+         USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY);
+     }
+@@ -364,7 +414,20 @@ static bool esp_rxavailable(struct uart_dev_s *dev)
+ 
+ static bool esp_txready(struct uart_dev_s *dev)
+ {
+-  return (bool)usb_serial_jtag_ll_txfifo_writable();
++  struct esp_priv_s *priv = (struct esp_priv_s *)dev->priv;
++
++  if (usb_serial_jtag_ll_txfifo_writable())
++    {
++      priv->host_online = true;
++      return true;
++    }
++
++  /* When no host CDC terminal is draining EP1 IN, report ready so
++   * uart_xmitchars() / uart_irqwrite() discards stale TX bytes instead of
++   * blocking tasks forever.
++   */
++
++  return !priv->host_online;
+ }
+ 
+ /****************************************************************************
+@@ -377,17 +440,63 @@ static bool esp_txready(struct uart_dev_s *dev)
+ 
+ static void esp_send(struct uart_dev_s *dev, int ch)
+ {
+-  /* Write the character to the buffer. */
++  struct esp_priv_s *priv = (struct esp_priv_s *)dev->priv;
++  uint8_t buf[1] =
++    {
++      (uint8_t)ch
++    };
+ 
+-  uint8_t buf[1] = {
+-    (uint8_t)ch
+-  };
++  if (!usb_serial_jtag_ll_txfifo_writable())
++    {
++      priv->host_online = false;
++      return;
++    }
+ 
++  priv->host_online = true;
+   usb_serial_jtag_ll_write_txfifo(buf, sizeof(buf));
++  usb_serial_jtag_ll_txfifo_flush();
++}
+ 
+-  /* Flush the character out. */
++/****************************************************************************
++ * Name: esp_sendbuf
++ *
++ * Description:
++ *   Send a block of bytes through the USB-Serial-JTAG EP1 IN FIFO.
++ *
++ ****************************************************************************/
+ 
+-  usb_serial_jtag_ll_txfifo_flush();
++static ssize_t esp_sendbuf(struct uart_dev_s *dev,
++                           const void *buf, size_t len)
++{
++  struct esp_priv_s *priv = (struct esp_priv_s *)dev->priv;
++  size_t chunk;
++  int written;
++
++  if (len == 0)
++    {
++      return 0;
++    }
++
++  if (!usb_serial_jtag_ll_txfifo_writable())
++    {
++      if (!priv->host_online)
++        {
++          return (ssize_t)len;
++        }
++
++      return 0;
++    }
++
++  priv->host_online = true;
++  chunk = (len > ESP_USBCDC_MAX_PKT) ? ESP_USBCDC_MAX_PKT : len;
++  written = usb_serial_jtag_ll_write_txfifo((const uint8_t *)buf,
++                                            (uint32_t)chunk);
++  if (written > 0)
++    {
++      usb_serial_jtag_ll_txfifo_flush();
++    }
++
++  return (ssize_t)written;
+ }
+ 
+ /****************************************************************************
+@@ -477,7 +586,37 @@ static int esp_ioctl(struct file *filep, int cmd, unsigned long arg)
+ 
+ void esp_usbserial_write(char ch)
+ {
+-  while (!esp_txready(&g_uart_usbserial));
++  struct esp_priv_s *priv =
++    (struct esp_priv_s *)g_uart_usbserial.priv;
++  uint8_t byte = (uint8_t)ch;
+ 
+-  esp_send(&g_uart_usbserial, ch);
++  if (!usb_serial_jtag_ll_txfifo_writable())
++    {
++      if (!priv->host_online)
++        {
++          return;
++        }
++
++      for (int wait_iter = 0; wait_iter < 200; wait_iter++)
++        {
++          esp_rom_delay_us(10);
++          if (usb_serial_jtag_ll_txfifo_writable())
++            {
++              break;
++            }
++        }
++
++      if (!usb_serial_jtag_ll_txfifo_writable())
++        {
++          priv->host_online = false;
++          return;
++        }
++    }
++
++  priv->host_online = true;
++  usb_serial_jtag_ll_write_txfifo(&byte, 1);
++  if (ch == '\n')
++    {
++      usb_serial_jtag_ll_txfifo_flush();
++    }
+ }
+diff --git a/arch/risc-v/src/common/espressif/esp_wifi_api.c b/arch/risc-v/src/common/espressif/esp_wifi_api.c
+index 3c60c3f3..82c83e4d 100644
+--- a/arch/risc-v/src/common/espressif/esp_wifi_api.c
++++ b/arch/risc-v/src/common/espressif/esp_wifi_api.c
+@@ -149,7 +149,11 @@ int esp_wifi_api_adapter_init(void)
+   wifi_cfg.sta_disconnected_pm = false;
+ #endif
+ 
+-  wifi_cfg.rx_ba_win          = CONFIG_ESPRESSIF_WIFI_TX_BA_WIN;
++#ifdef CONFIG_ESPRESSIF_WIFI_AMPDU_RX_ENABLED
++  wifi_cfg.rx_ba_win          = CONFIG_ESPRESSIF_WIFI_RX_BA_WIN;
++#else
++  wifi_cfg.rx_ba_win          = 0;
++#endif
+   wifi_cfg.static_rx_buf_num  = CONFIG_ESPRESSIF_WIFI_STATIC_RX_BUFFER_NUM;
+   wifi_cfg.static_tx_buf_num  = CONFIG_ESPRESSIF_WIFI_STATIC_TX_BUFFER_NUM;
+   wifi_cfg.dynamic_rx_buf_num = CONFIG_ESPRESSIF_WIFI_DYNAMIC_RX_BUFFER_NUM;
+diff --git a/arch/risc-v/src/common/espressif/esp_wifi_utils.c b/arch/risc-v/src/common/espressif/esp_wifi_utils.c
+index f71f0e77..1f704972 100644
+--- a/arch/risc-v/src/common/espressif/esp_wifi_utils.c
++++ b/arch/risc-v/src/common/espressif/esp_wifi_utils.c
+@@ -622,7 +622,9 @@ void esp_wifi_scan_event_parse(void)
+                     &priv->scan_result[priv->scan_result_size];
+               iwe->len = ESP_IW_EVENT_SIZE(data);
+               iwe->cmd = SIOCGIWENCODE;
+-              iwe->u.data.flags = IW_ENCODE_ENABLED | IW_ENCODE_NOKEY;
++              iwe->u.data.flags =
++                (ap_list_buffer[bss_count].authmode == WIFI_AUTH_OPEN) ?
++                IW_ENCODE_DISABLED : (IW_ENCODE_ENABLED | IW_ENCODE_NOKEY);
+               iwe->u.data.length = 0;
+               iwe->u.essid.pointer = NULL;
+ 
+diff --git a/arch/risc-v/src/common/espressif/esp_wlan_netdev.c b/arch/risc-v/src/common/espressif/esp_wlan_netdev.c
+index dc5e7fc5..449851c4 100644
+--- a/arch/risc-v/src/common/espressif/esp_wlan_netdev.c
++++ b/arch/risc-v/src/common/espressif/esp_wlan_netdev.c
+@@ -1015,14 +1015,11 @@ static int wlan_rx_done(struct esp_wlan_priv_s *priv,
+       goto out;
+     }
+ 
++  ret = OK;
++
+   flags = spin_lock_irqsave(&priv->rx_lock);
+   netpkt_add_queue(pkt, &priv->netdev_rx_queue);
+   spin_unlock_irqrestore(&priv->rx_lock, flags);
+-  if (ret < 0)
+-    {
+-      wlerr("ERROR: Failed to add packet to queue\n");
+-      goto out;
+-    }
+ 
+ out:
+   if (eb != NULL)
+@@ -1034,8 +1031,10 @@ out:
+     {
+       netpkt_free(&priv->dev, pkt, NETPKT_RX);
+     }
+-
+-  netdev_lower_rxready(&priv->dev);
++  else if (ret == OK)
++    {
++      netdev_lower_rxready(&priv->dev);
++    }
+ 
+   return ret;
+ }
+diff --git a/boards/Kconfig b/boards/Kconfig
+index 581ac43e..bc9c384e 100644
+--- a/boards/Kconfig
++++ b/boards/Kconfig
+@@ -587,6 +587,15 @@ config ARCH_BOARD_ESP32_C3_ZERO
+ 		The ESP32-C3-Zero from Waveshare features the ESP32-C3 CPU with a RISC-V core,
+ 		supporting IEEE 802.11 b/g/n WiFi, and Bluetooth 5 (BLE) protocols.
+ 
++config ARCH_BOARD_XTEINK_X4
++	bool "Xteink X4 E-Reader (ESP32-C3)"
++	depends on ARCH_CHIP_ESP32C3
++	select FB_UPDATE if VIDEO_FB
++	---help---
++		Xteink X4 pocket e-reader powered by an ESP32-C3 (16 MB SPI Flash),
++		4.26-inch 800x480 SSD1677 e-paper display, MicroSD slot, ADC button
++		ladders, and USB Serial/JTAG console.
++
+ config ARCH_BOARD_ESP32S2_KALUGA_1
+ 	bool "Espressif ESP32-S2-Kaluga-1 V1.3"
+ 	depends on ARCH_CHIP_ESP32S2WROVER
+@@ -4365,6 +4374,7 @@ config ARCH_BOARD
+ 	default "esp32c3-xiao"                 if ARCH_BOARD_ESP32C3_XIAO
+ 	default "esp32c3-supermini"            if ARCH_BOARD_ESP32C3_SUPERMINI
+ 	default "esp32-c3-zero"                if ARCH_BOARD_ESP32_C3_ZERO
++	default "xteink-x4"                    if ARCH_BOARD_XTEINK_X4
+ 	default "esp32s2-kaluga-1"             if ARCH_BOARD_ESP32S2_KALUGA_1
+ 	default "esp32s2-saola-1"              if ARCH_BOARD_ESP32S2_SAOLA_1
+ 	default "franzininho-wifi"             if ARCH_BOARD_FRANZININHO_WIFI
+@@ -5851,6 +5861,9 @@ endif
+ if ARCH_BOARD_ESP32_C3_ZERO
+ source "boards/risc-v/esp32c3/esp32-c3-zero/Kconfig"
+ endif
++if ARCH_BOARD_XTEINK_X4
++source "boards/risc-v/esp32c3/xteink-x4/Kconfig"
++endif
+ if ARCH_BOARD_ESP32S2_KALUGA_1
+ source "boards/xtensa/esp32s2/esp32s2-kaluga-1/Kconfig"
+ endif
+diff --git a/cmake/nuttx_toolchain.cmake b/cmake/nuttx_toolchain.cmake
+index 468fa0b2..ea9235d0 100644
+--- a/cmake/nuttx_toolchain.cmake
++++ b/cmake/nuttx_toolchain.cmake
+@@ -44,7 +44,7 @@ endif()
+ if((NOT MSVC)
+    AND (NOT CONFIG_ARCH_TOOLCHAIN_GHS)
+    AND (NOT CONFIG_ARCH_TOOLCHAIN_TASKING))
+-  if(CONFIG_OUTPUT_STRIP_PATHS)
++  if(CONFIG_OUTPUT_STRIP_PATHS AND NOT "${NUTTX_DIR}" MATCHES " ")
+     add_compile_options(-fmacro-prefix-map=${NUTTX_DIR}=)
+     add_compile_options(-fmacro-prefix-map=${NUTTX_APPS_DIR}=)
+     add_compile_options(-fmacro-prefix-map=${NUTTX_BOARD_ABS_DIR}=)
+diff --git a/fs/fat/fs_fat32util.c b/fs/fat/fs_fat32util.c
+index 613afe84..3876dd52 100644
+--- a/fs/fat/fs_fat32util.c
++++ b/fs/fat/fs_fat32util.c
+@@ -38,6 +38,7 @@
+ #include <nuttx/debug.h>
+ 
+ #include <nuttx/kmalloc.h>
++#include <nuttx/signal.h>
+ #include <nuttx/fs/fs.h>
+ #include <nuttx/fs/fat.h>
+ 
+@@ -2145,6 +2146,10 @@ int fat_computefreeclusters(struct fat_mountpt_s *fs)
+ 
+               offset = 0;
+               fatsector++;
++              if (((fatsector - fs->fs_fatbase) & 0xff) == 0)
++                {
++                  nxsched_usleep(1000);
++                }
+             }
+ 
+           /* FAT16 and FAT32 differ only on the size of each cluster start
+@@ -2201,6 +2206,79 @@ int fat_nfreeclusters(struct fat_mountpt_s *fs, fsblkcnt_t *pfreeclusters)
+       return OK;
+     }
+ 
++  /* On large FAT32 SD cards (>2048 FAT sectors, e.g. 32-128 GB) whose
++   * FSInfo free cluster count is 0xffffffff (unknown), scanning the entire
++   * FAT over SPI would block statfs() for 30-120+ seconds. Sample 256
++   * strided FAT sectors (~150 ms) to report free space quickly while keeping
++   * fs_fsifreecount untouched (0xffffffff) per FAT32 spec.
++   */
++
++  if (fs->fs_type == FSTYPE_FAT32 && fs->fs_hwsectorsize >= 4)
++    {
++      uint32_t entries_per_sec = fs->fs_hwsectorsize / 4;
++      uint32_t total_entries = fs->fs_nclusters + 2;
++      uint32_t total_fat_secs =
++        (total_entries + entries_per_sec - 1) / entries_per_sec;
++
++      if (total_fat_secs > 2048)
++        {
++          uint32_t stride = total_fat_secs / 256;
++          uint32_t sampled_entries = 0;
++          uint32_t sampled_free = 0;
++          uint32_t s;
++
++          if (stride == 0)
++            {
++              stride = 1;
++            }
++
++          for (s = 0; s < total_fat_secs; s += stride)
++            {
++              int sret = fat_fscacheread(fs, fs->fs_fatbase + s);
++              uint32_t first_idx = (s == 0) ? 2 : 0;
++              uint32_t idx;
++
++              if (sret < 0)
++                {
++                  return sret;
++                }
++
++              for (idx = first_idx; idx < entries_per_sec; idx++)
++                {
++                  uint32_t cl = s * entries_per_sec + idx;
++                  if (cl >= total_entries)
++                    {
++                      break;
++                    }
++
++                  sampled_entries++;
++                  if (FAT_GETFAT32(fs->fs_buffer, idx * 4) == 0)
++                    {
++                      sampled_free++;
++                    }
++                }
++
++              if ((s & 0x3f) == 0)
++                {
++                  nxsched_usleep(1000);
++                }
++            }
++
++          if (sampled_entries > 0)
++            {
++              *pfreeclusters = (fsblkcnt_t)
++                (((uint64_t)sampled_free * fs->fs_nclusters) /
++                 sampled_entries);
++            }
++          else
++            {
++              *pfreeclusters = 0;
++            }
++
++          return OK;
++        }
++    }
++
+   /* Otherwise, we will have to compute the number of free clusters */
+ 
+   int ret;
