@@ -22,12 +22,24 @@ function Replace-DirectoryContents {
         throw "Source directory not found: $Source"
     }
 
+    $Staging = "$Destination.tmp"
+    if (Test-Path $Staging) {
+        Remove-Item -Recurse -Force $Staging
+    }
+
+    $Parent = Split-Path -Parent $Destination
+    if (-not (Test-Path $Parent)) {
+        New-Item -ItemType Directory -Force -Path $Parent | Out-Null
+    }
+
+    New-Item -ItemType Directory -Force -Path $Staging | Out-Null
+    Copy-Item -Recurse -Force -Path (Join-Path $Source "*") -Destination $Staging
+
     if (Test-Path $Destination) {
         Remove-Item -Recurse -Force $Destination
     }
 
-    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
-    Copy-Item -Recurse -Force -Path (Join-Path $Source "*") -Destination $Destination
+    Move-Item -Force -Path $Staging -Destination $Destination
 }
 
 Write-Host "Syncing board overlay..."

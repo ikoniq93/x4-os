@@ -573,7 +573,7 @@ int x4_loader_run_app(struct x4_app_ctx_s *ctx, const char *path,
       uint32_t val;
 
       ret = x4_read_exact(fd, &r_off, sizeof(r_off));
-      if (ret < 0 || (r_off + 4U) > hdr.code_size)
+      if (ret < 0 || hdr.code_size < 4U || r_off > (hdr.code_size - 4U))
         {
           free(mem);
           close(fd);

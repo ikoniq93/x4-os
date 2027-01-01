@@ -178,7 +178,7 @@ int X4APP_ENTRY x4app_main(struct x4_app_ctx_s *ctx,
   uint32_t last_step_ms;
   bool full_redraw = true;
 
-  if (sdk == NULL || sdk->abi_version != X4_EXTAPP_ABI_VER)
+  if (ctx == NULL || sdk == NULL || sdk->abi_version != X4_EXTAPP_ABI_VER)
     {
       return -1;
     }

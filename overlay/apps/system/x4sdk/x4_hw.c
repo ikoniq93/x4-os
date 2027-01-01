@@ -182,7 +182,10 @@ bool x4_hw_probe_sd(bool *node_ok, bool *mounted, int *out_errno,
           /* Card was ejected or became unresponsive while mounted */
 
           err = errno;
-          umount2("/mnt/sd", MNT_FORCE);
+          if (umount2("/mnt/sd", MNT_FORCE) < 0)
+            {
+              printf("[SD] umount2(/mnt/sd) failed: errno=%d\n", errno);
+            }
           is_mounted = false;
           g_sd_stat_valid = false;
           g_sd_cached_err = err;
@@ -643,9 +646,9 @@ bool x4_hw_wifi_save_creds(const char *ssid, const char *pass)
       fp = fopen("/data/wifi.txt", "w");
       if (fp != NULL)
         {
-          fprintf(fp, "ssid=%s\npsk=%s\n", ssid, pass);
-          fclose(fp);
-          saved = true;
+          int wret = fprintf(fp, "ssid=%s\npsk=%s\n", ssid, pass);
+          int cret = fclose(fp);
+          saved = (wret >= 0 && cret == 0);
         }
     }
 
@@ -654,9 +657,9 @@ bool x4_hw_wifi_save_creds(const char *ssid, const char *pass)
       fp = fopen("/tmp/x4_wifi.txt", "w");
       if (fp != NULL)
         {
-          fprintf(fp, "ssid=%s\npsk=%s\n", ssid, pass);
-          fclose(fp);
-          saved = true;
+          int wret = fprintf(fp, "ssid=%s\npsk=%s\n", ssid, pass);
+          int cret = fclose(fp);
+          saved = (wret >= 0 && cret == 0);
         }
     }
 
